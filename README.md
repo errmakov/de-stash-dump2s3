@@ -21,3 +21,11 @@ Last 3 months dumps (1st day of month):
 - 2024-06-01 
 - 2024-05-01 
 - 2024-04-01 
+
+## Failures
+If any database can't be dumped or uploaded, the script reports it, exits with a non-zero code and keeps all old dumps. An incomplete dump is never uploaded.
+
+Dumps use `--single-transaction`: InnoDB tables are consistent and not locked. Tables in other engines (e.g. MyISAM) may be inconsistent if written to during the dump.
+
+## Tests
+`python3 -m unittest discover tests`

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import re
 import argparse
 import sys
+import tempfile
 
 # Save days function
 def generate_daily(input_date):
@@ -79,6 +80,22 @@ def list_s3_folders(bucket_name, prefix, s3_client):
     folders = sorted(folders)
     return folders
 
+# Dump a database into a gzip file, streaming so memory use doesn't grow with database size
+def dump_database(db, path, user):
+    dump_cmd = ["mysqldump", "-u", user, "--single-transaction", "--databases", db]
+    with open(path, "wb") as f:
+        with subprocess.Popen(dump_cmd, stdout=subprocess.PIPE) as dump:
+            with subprocess.Popen(["gzip"], stdin=dump.stdout, stdout=f) as compress:
+                # Leave gzip as the only reader, so mysqldump stops if gzip dies
+                dump.stdout.close()
+    if dump.returncode != 0 or compress.returncode != 0:
+        sys.stderr.write(
+            f"Dump of {db} failed, not uploaded "
+            f"(mysqldump exit code {dump.returncode}, gzip exit code {compress.returncode})\n"
+        )
+        return False
+    return True
+
 # Parse command-line arguments
 parser = argparse.ArgumentParser(
     description="Backup MySQL/MariaDB databases to AWS S3 with retention policy.",
@@ -120,27 +137,29 @@ now_utc = datetime.now(timezone.utc)
 DATE = now_utc.strftime("%Y-%m-%d")
 TIME = now_utc.strftime("%H-%M")
 
-TMP_FOLDER = "/tmp"
-BACKUP_DIR = f"{TMP_FOLDER}/{DATE}/{TIME}"
-
-# Ensure the backup directory exists
-os.makedirs(BACKUP_DIR, exist_ok=True)
-
 # Get the list of databases
 result = subprocess.run(["mysql", "-u", MYSQL_USER, "-e", "SHOW DATABASES;"], capture_output=True, text=True)
+if result.returncode != 0:
+    sys.exit(f"Can't list databases: {result.stderr.strip()}")
 databases = [db for db in result.stdout.split() if db not in EXCLUDE_DB and db != "Database"]
+if not databases:
+    sys.exit("There are no databases to back up")
 
 exit_status = 0
+
+# Private (0700) directory: dumps must not be readable by other users
+backup_dir = tempfile.TemporaryDirectory(prefix="dump2s3-")
 
 # Backup each database
 for db in databases:
     filename = f"{db}.sql.gz"
-    full_path = f"{BACKUP_DIR}/{filename}"
+    full_path = f"{backup_dir.name}/{filename}"
 
-    # Dump the database and gzip it
-    with open(full_path, "wb") as f:
-        dump_result = subprocess.run(["mysqldump", "-u", MYSQL_USER, "--databases", db], stdout=subprocess.PIPE)
-        gzip_result = subprocess.run(["gzip"], input=dump_result.stdout, stdout=f)
+    # Never upload an incomplete dump
+    if not dump_database(db, full_path, MYSQL_USER):
+        exit_status = -1
+        os.remove(full_path)
+        continue
 
     # Upload to S3
     upload_cmd = [
@@ -161,10 +180,11 @@ for db in databases:
     os.remove(full_path)
 
 # Clean up the temporary directory
-try:
-    os.removedirs(BACKUP_DIR)
-except OSError:
-    pass
+backup_dir.cleanup()
+
+# Keep all old backups if today's set is incomplete
+if exit_status != 0:
+    sys.exit(exit_status)
 
 # Retention policy: keep only necessary backups
 session = boto3.Session(profile_name=PROFILE)
@@ -191,8 +211,5 @@ for folder in existing_folders:
             }
         )
 
-if OUTPUT and exit_status == 0:
+if OUTPUT:
     print(f"Well done for {BUCKET_NAME}/{DEST_FOLDER}")
-
-sys.exit(exit_status)
-
