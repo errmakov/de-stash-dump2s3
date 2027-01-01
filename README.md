@@ -27,5 +27,7 @@ If any database can't be dumped or uploaded, the script reports it, exits with a
 
 Dumps use `--single-transaction`: InnoDB tables are consistent and not locked. Tables in other engines (e.g. MyISAM) may be inconsistent if written to during the dump.
 
+The script uses `mariadb` and `mariadb-dump` when installed, otherwise `mysql` and `mysqldump`.
+
 ## Tests
 `python3 -m unittest discover tests`

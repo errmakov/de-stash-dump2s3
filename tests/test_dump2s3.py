@@ -5,6 +5,7 @@ Run with: python3 -m unittest discover tests
 import gzip
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "de-stash-dump2s3.py"
 MB = 1024 * 1024
+# The only system programs the script and the stubs see, so installed database clients don't interfere
+SYSTEM_TOOLS = ["sh", "cat", "head", "basename", "dirname", "stat", "cp", "gzip"]
 
 MYSQL_STUB = """#!/bin/sh
 [ -n "$FAIL_MYSQL" ] && { echo "mysql: access denied" >&2; exit 1; }
@@ -68,6 +71,8 @@ class Dump2S3Test(unittest.TestCase):
         self.work = Path(tmp.name)
         (self.work / "bin").mkdir()
         (self.work / "uploads").mkdir()
+        for tool in SYSTEM_TOOLS:
+            (self.work / "bin" / tool).symlink_to(shutil.which(tool))
         (self.work / "boto3.py").write_text(BOTO3_STUB)
         self.stub("mysql", MYSQL_STUB)
         self.stub("mysqldump", MYSQLDUMP_STUB)
@@ -75,6 +80,7 @@ class Dump2S3Test(unittest.TestCase):
 
     def stub(self, name, body):
         path = self.work / "bin" / name
+        path.unlink(missing_ok=True)
         path.write_text(body)
         path.chmod(0o755)
 
@@ -88,7 +94,7 @@ class Dump2S3Test(unittest.TestCase):
             capture_output=True, text=True, timeout=120, preexec_fn=limit_memory,
             env={
                 **os.environ,
-                "PATH": f"{self.work}/bin:{os.environ['PATH']}",
+                "PATH": f"{self.work}/bin",
                 "PYTHONPATH": str(self.work),
                 "WORK": str(self.work),
                 "DATABASES": "db_one db_two",
@@ -117,6 +123,18 @@ class Dump2S3Test(unittest.TestCase):
         dump = gzip.decompress((self.work / "uploads/db_one.sql.gz").read_bytes())
         self.assertEqual(dump, b"-- dump of db_one\n")
         self.assertTrue(self.retention_ran())
+
+    def test_prefers_mariadb_program_names(self):
+        self.stub("mariadb", MYSQL_STUB)
+        self.stub("mariadb-dump", MYSQLDUMP_STUB)
+        for old_name in ("mysql", "mysqldump"):
+            self.stub(old_name, '#!/bin/sh\necho "Deprecated program name" >&2\nexit 1\n')
+
+        result = self.run_script()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.uploads(), ["db_one.sql.gz", "db_two.sql.gz"])
 
     def test_dumps_without_locking_tables(self):
         self.run_script()

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import re
 import argparse
 import sys
+import shutil
 import tempfile
 
 # Save days function
@@ -80,9 +81,13 @@ def list_s3_folders(bucket_name, prefix, s3_client):
     folders = sorted(folders)
     return folders
 
+# MariaDB renamed its programs and warns about the old names; MySQL has only the old ones
+def client_program(mariadb_name, mysql_name):
+    return mariadb_name if shutil.which(mariadb_name) else mysql_name
+
 # Dump a database into a gzip file, streaming so memory use doesn't grow with database size
 def dump_database(db, path, user):
-    dump_cmd = ["mysqldump", "-u", user, "--single-transaction", "--databases", db]
+    dump_cmd = [client_program("mariadb-dump", "mysqldump"), "-u", user, "--single-transaction", "--databases", db]
     with open(path, "wb") as f:
         with subprocess.Popen(dump_cmd, stdout=subprocess.PIPE) as dump:
             with subprocess.Popen(["gzip"], stdin=dump.stdout, stdout=f) as compress:
@@ -91,7 +96,7 @@ def dump_database(db, path, user):
     if dump.returncode != 0 or compress.returncode != 0:
         sys.stderr.write(
             f"Dump of {db} failed, not uploaded "
-            f"(mysqldump exit code {dump.returncode}, gzip exit code {compress.returncode})\n"
+            f"({dump_cmd[0]} exit code {dump.returncode}, gzip exit code {compress.returncode})\n"
         )
         return False
     return True
@@ -138,7 +143,7 @@ DATE = now_utc.strftime("%Y-%m-%d")
 TIME = now_utc.strftime("%H-%M")
 
 # Get the list of databases
-result = subprocess.run(["mysql", "-u", MYSQL_USER, "-e", "SHOW DATABASES;"], capture_output=True, text=True)
+result = subprocess.run([client_program("mariadb", "mysql"), "-u", MYSQL_USER, "-e", "SHOW DATABASES;"], capture_output=True, text=True)
 if result.returncode != 0:
     sys.exit(f"Can't list databases: {result.stderr.strip()}")
 databases = [db for db in result.stdout.split() if db not in EXCLUDE_DB and db != "Database"]
